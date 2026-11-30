@@ -233,6 +233,29 @@ class Ernie55PagedKVCache(DSV4PagedKVCache):
             sizes = _ernie55_pool_sizes(config, num_pages + 1)
         assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
         real = ernie55_pool_bytes(sizes, args, config.max_running_req + 1, getattr(config, "kv_format", NONE))
+        if (
+            config.num_page_override is not None
+            and not getattr(config, "moe_cache_auto", False)
+            and real > available_memory
+        ):
+            # Same config-time refusal as the below-floor check: an oversized pin would
+            # boot into the activation headroom and OOM on the first prefill. Auto-sizing
+            # reserved the pin in the expert plan already; drift there is headroom's job.
+            try:
+                fit = ernie55_solve_num_pages(
+                    available_memory, args, _dsv4_swa_ratio(config),
+                    floor_win_pages=floor, P=P, n_scratch=config.max_running_req + 1,
+                    kv_format=getattr(config, "kv_format", NONE),
+                ).full_token - P
+            except ValueError:
+                fit = 0
+            raise ValueError(
+                f"--num-pages {num_pages} ({num_pages * P} tokens) of ERNIE 5.5 KV needs {mem_GB(real)}, "
+                f"over the startup budget {mem_GB(available_memory)}; the largest fitting pin is "
+                f"{fit} tokens. Lower --num-tokens/--num-pages, raise --memory-ratio, or free GPU "
+                "memory: the pin must leave the (1 - memory_ratio) headroom for CUDA graphs "
+                "and activations."
+            )
         logger.info(
             f"Allocating {num_pages * P} tokens for ERNIE 5.5 KV cache "
             f"({sizes.n_win_pages} window pages, {len(args.dsa_layer_ids)} DSA slabs), "

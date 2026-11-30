@@ -212,6 +212,29 @@ class DSV4PagedKVCache(WindowTierPagedPool):
             sizes = _dsv4_pool_sizes(config, num_pages + 1)  # +1 for dummy page
         assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
         real = dsv4_pool_bytes(sizes, dsv4_args, config.max_running_req + 1)
+        if (
+            config.num_page_override is not None
+            and not getattr(config, "moe_cache_auto", False)
+            and real > available_memory
+        ):
+            # Same config-time refusal as the below-floor check: an oversized pin would
+            # boot into the activation headroom and OOM on the first prefill. Auto-sizing
+            # reserved the pin in the expert plan already; drift there is headroom's job.
+            try:
+                fit = dsv4_solve_num_pages(
+                    available_memory, dsv4_args, _dsv4_swa_ratio(config),
+                    floor_win_pages=floor, P=P,
+                    n_scratch=config.max_running_req * getattr(config, "decode_rows_per_req", 1) + 1,
+                ).full_token - P
+            except ValueError:
+                fit = 0
+            raise ValueError(
+                f"--num-pages {num_pages} ({num_pages * P} tokens) of DSV4 KV needs {mem_GB(real)}, "
+                f"over the startup budget {mem_GB(available_memory)}; the largest fitting pin is "
+                f"{fit} tokens. Lower --num-tokens/--num-pages, raise --memory-ratio, or free GPU "
+                "memory: the pin must leave the (1 - memory_ratio) headroom for CUDA graphs "
+                "and activations."
+            )
         logger.info(
             f"Allocating {num_pages * P} tokens for DSV4 KV cache "
             f"({sizes.n_win_pages} window pages), total = {mem_GB(real)}"

@@ -131,7 +131,9 @@ def register_control_routes(
         state = get_state()
         stats = getattr(state, "stats", None)
         slots = getattr(stats, "slots", None)
-        n_ctx = int(getattr(getattr(state, "config", None), "max_seq_len", 0) or 0)
+        from .slots import serving_context_length
+
+        n_ctx = serving_context_length(state)
         return slots.rows(n_ctx) if slots is not None else []
 
     from .stats import build_stats

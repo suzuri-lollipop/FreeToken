@@ -81,9 +81,12 @@ class BackendHandle:
 
 
 class WorkerDied(Exception):
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, fatal: bool = False) -> None:
         super().__init__(message)
         self.message = message
+        # A deterministic config refusal ("fatal" ack): rebuilding with the same args fails
+        # identically, so the supervisor reports and stops instead of reviving.
+        self.fatal = fatal
 
 
 def _first_dead(processes: List[Any]) -> Any | None:
@@ -96,27 +99,29 @@ def _first_dead(processes: List[Any]) -> Any | None:
     return None
 
 
-def _as_error(msg: Any) -> str | None:
-    """The reason a dying worker pushed as ("error", reason), or None for any other ack — lets
+def _as_error(msg: Any, tag: str = "error") -> str | None:
+    """The reason a dying worker pushed as (tag, reason), or None for any other ack — lets
     the supervisor report the real cause (e.g. a config ValueError) rather than the generic
-    "exited during load"."""
-    if isinstance(msg, tuple) and msg and msg[0] == "error":
+    "exited during load". The "fatal" tag marks a deterministic config refusal."""
+    if isinstance(msg, tuple) and msg and msg[0] == tag:
         return str(msg[1]) if len(msg) > 1 else "backend worker failed during load"
     return None
 
 
-def _drain_pending_error(get: Callable[[float], Any], attempts: int = 5, timeout: float = 0.02) -> str | None:
-    """After a worker death, poll the ack queue briefly for a final ("error", reason) ack still
-    in flight (the queue feeder flushes on process exit), so the real reason wins over the
-    generic message. Bounded so a genuinely reason-less death still fails fast."""
+def _drain_pending_error(get: Callable[[float], Any], attempts: int = 5, timeout: float = 0.02) -> "tuple[str, bool] | None":
+    """After a worker death, poll the ack queue briefly for a final ("error"/"fatal", reason)
+    ack still in flight (the queue feeder flushes on process exit), so the real reason wins
+    over the generic message. Returns (reason, fatal); bounded so a genuinely reason-less
+    death still fails fast."""
     for _ in range(attempts):
         try:
             msg = get(timeout)
         except Empty:
             continue
-        err = _as_error(msg)
-        if err is not None:
-            return err
+        for tag, fatal in (("fatal", True), ("error", False)):
+            err = _as_error(msg, tag)
+            if err is not None:
+                return err, fatal
     return None
 
 
@@ -260,9 +265,15 @@ def drain_ready(
             if dead is not None:
                 # The worker may have pushed its real failure reason just before exiting; give
                 # the queue a brief window to surface it, else fall back to the generic message.
-                reason = _drain_pending_error(get)
-                raise WorkerDied(reason or f"backend worker {getattr(dead, 'name', '?')} exited during load")
+                pending = _drain_pending_error(get)
+                if pending is not None:
+                    reason, fatal = pending
+                    raise WorkerDied(reason, fatal=fatal)
+                raise WorkerDied(f"backend worker {getattr(dead, 'name', '?')} exited during load")
             continue
+        err = _as_error(msg, "fatal")
+        if err is not None:
+            raise WorkerDied(err, fatal=True)
         err = _as_error(msg)
         if err is not None:
             raise WorkerDied(err)
@@ -281,6 +292,7 @@ def run_backend_supervisor(
     progress: LoadProgress,
     on_ready: Callable[[], None],
     on_failure: Callable[[str], None] | None = None,
+    on_fatal: Callable[[str], None] | None = None,
     poll: float = 1.0,
     on_meta: Callable[[dict], None] | None = None,
     is_shutting_down: Callable[[], bool] | None = None,
@@ -317,7 +329,12 @@ def run_backend_supervisor(
     the supervisor reports once and returns, as before.
 
     ``frozen()`` is polled on the same tick and returns a reason when the backend has hung
-    without exiting (see FrozenEngine); ``on_restart`` reports each revive attempt."""
+    without exiting (see FrozenEngine); ``on_restart`` reports each revive attempt.
+
+    A "fatal" startup refusal (a deterministic config ValueError) skips the revive entirely:
+    the same args fail identically on every attempt, so ``on_failure`` reports the cause and
+    ``on_fatal`` fires once (the caller takes the serve down) instead of re-loading weights
+    into the same error until the tries run out."""
 
     def _shutting_down() -> bool:
         return bool(is_shutting_down is not None and is_shutting_down())
@@ -405,6 +422,15 @@ def run_backend_supervisor(
             if _shutting_down():
                 return
             reason = exc.message
+            if exc.fatal:
+                # Deterministic config refusal: report and stop. Reviving would re-run the
+                # same args into the same error (re-loading the weights every attempt) and
+                # then idle at 503, which a launcher watching the process never sees end.
+                if on_failure is not None:
+                    on_failure(reason)
+                if on_fatal is not None:
+                    on_fatal(reason)
+                return
         else:
             on_ready()
             state["ready_at"] = time.monotonic()
