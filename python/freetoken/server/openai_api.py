@@ -805,10 +805,13 @@ def _served_model_name(state: Any) -> str:
 
 
 def _model_context_length(state: Any) -> int | None:
-    """The model ceiling, not `min(ceiling, KV budget)`: a rebuild moves the latter, and agents
-    read this once at startup."""
+    """The serving ceiling (model cap bounded by the live KV pool), not the trained ceiling
+    alone: agents read this once at startup to budget compaction, and a rebuild that moves
+    the pool is re-read on the next poll rather than promised beyond what admission enforces."""
     try:  # never 500 a metadata route: max_seq_len walks into the HF config on some builds
-        value = int(state.config.max_seq_len)
+        from .slots import serving_context_length
+
+        value = serving_context_length(state)
     except Exception:  # noqa: BLE001
         return None
     return value if value > 0 else None

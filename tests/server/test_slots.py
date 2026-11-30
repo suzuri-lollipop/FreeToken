@@ -207,3 +207,9 @@ def test_one_metrics_doc_serves_bench_and_dashboard(clock):
     assert len(rows) == 2
     assert rows[0]["n_ctx"] == 4096 and rows[0]["state"] == "prefill"
     assert rows[1]["state"] == "idle"
+
+    # The context denominator is the serving cap: a 2048-token pool under the 4096 ceiling
+    # reads 2048 on the engine block and every slot row (the launcher draws "used / cap").
+    state.cache_pools = {"num_pages": 2048, "page_size": 1}
+    assert client.get("/metrics").json()["engine"]["max_context"] == 2048
+    assert client.get("/slots").json()[0]["n_ctx"] == 2048

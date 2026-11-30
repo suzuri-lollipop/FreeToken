@@ -48,6 +48,41 @@ def test_loop_disables_moe_fetch_overlap():
     assert not config.decode_fetch_overlap
 
 
+def test_prefill_chunk_capped_to_the_activation_headroom(monkeypatch):
+    from freetoken.distributed import DistributedInfo
+    from freetoken.engine import engine
+    from freetoken.scheduler.config import SchedulerConfig
+
+    def mini_sched():
+        config = SchedulerConfig(
+            model_path="/tmp/freetoken-inkling2-test",
+            tp_info=DistributedInfo(rank=0, size=1), dtype=torch.bfloat16,
+        )
+        object.__setattr__(config, "model_config", parse_config(SimpleNamespace(**_mini_hf_dict())))
+        return config
+
+    # Mini on a 24 GiB card at ratio 0.9: the 8192 default's ~2.3 GiB activation peak
+    # would eat the whole headroom and OOM the first long prompt; the cap lands at 5120.
+    monkeypatch.setattr(engine.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(engine.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        engine.torch.cuda, "get_device_properties",
+        lambda dev: SimpleNamespace(total_memory=24 * 2**30),
+    )
+    config = mini_sched()
+    assert config.max_extend_tokens == 8192
+    engine._adjust_config(config)
+    assert config.max_extend_tokens == 5120
+    # a big headroom never grows the chunk past the requested/default size
+    monkeypatch.setattr(
+        engine.torch.cuda, "get_device_properties",
+        lambda dev: SimpleNamespace(total_memory=240 * 2**30),
+    )
+    config = mini_sched()
+    engine._adjust_config(config)
+    assert config.max_extend_tokens == 8192
+
+
 def test_visit_schedule_and_kv_groups():
     mc = parse_config(SimpleNamespace(**_hf_dict()))
     args = mc.inkling2_args

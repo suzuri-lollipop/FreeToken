@@ -80,6 +80,12 @@ parsers all resolve automatically from the checkpoint and the GPU.
 
 ### Engine recovery
 
+Startup is model-first: the API port is not bound until the engine's workers report ready, so a
+launcher probing the port reads "closed = still loading, open = serving". A startup failure that
+will not be retried (a fatal config refusal, or any death with `FREETOKEN_BACKEND_RESTART=0`)
+exits non-zero without ever binding. Shell mode (`ft shell --model`) binds early instead, because
+its TUI renders the load progress from `/health`.
+
 The engine runs in worker processes that the serve supervises. When one exits after readiness, or
 hangs without exiting, the serve does not keep answering requests over a dead model: it closes
 admission (new requests get a retryable `503` with a `Retry-After` and a message naming the
@@ -183,7 +189,7 @@ not on identical text, unless you have verified repeatability at TP=1 first.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--memory-ratio` | 0.9 | Fraction of the GPU's total VRAM the engine's whole per-rank footprint may use (weights + MoE cache + KV + CUDA context); the remainder is runtime headroom for CUDA graphs and activations |
-| `--num-pages` / `--num-tokens` | auto | KV capacity override in pages / tokens (mutually exclusive; auto sizes from VRAM left after weights and MoE cache) |
+| `--num-pages` / `--num-tokens` | auto | KV capacity override in pages / tokens (mutually exclusive; auto sizes from VRAM left after weights and MoE cache). A pin larger than the `--memory-ratio` budget is refused at startup with the largest fitting value: it must leave the remainder as headroom for CUDA graphs and activations. Under `--moe-cache-auto` the expert plan reserves the pin itself (and refuses an impossible pin there), so the pin is honored at KV init |
 | `--embed-weights` | gpu | Where the input token embedding tables live. `host` keeps them in pinned host RAM and each lookup reads its rows over PCIe, so their VRAM goes to the expert cache and KV. A table tied to the LM head stays on the GPU, and `host` is refused when there is no other table; Gemma-4 E2B / E4B's per-layer table is the one that moves, the way those models fit an 8 GB GPU |
 | `--online-quant` | - | Convert the Linear layers and input embedding tables that the checkpoint stores in bf16 at load. `df11` compresses them losslessly to about 11 bits per weight and decodes them bit-for-bit on use: about 30% less VRAM for those weights, at the cost of a decode per use. Layers the checkpoint quantizes, the LM head, a table tied to it, vision encoders and layers whose weight the model reads directly are left as they are, and so are tables under TP > 1; refused when no layer qualifies |
 | `--online-quant-modules` | all | Limit `--online-quant` to these modules: comma-separated checkpoint module names or glob patterns, e.g. `model.layers.*.self_attn,model.embed_tokens` (`model.language_model.layers.*` where the checkpoint nests the text model); a name also covers the modules under it, and one that selects no convertible layer is refused. A fused layer (`qkv_proj`) must be covered in all of its checkpoint parts |

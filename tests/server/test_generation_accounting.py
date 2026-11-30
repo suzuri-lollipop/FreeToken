@@ -109,8 +109,9 @@ def _last_row() -> dict:
     return rows[-1]
 
 
-@pytest.mark.parametrize("pools, expected", [(None, 1), ({"page_size": 64}, 64)])
-def test_stats_reports_backend_page_size(pools, expected):
+@pytest.mark.parametrize("pools, expected, expected_ctx",
+                         [(None, 1, 130), ({"page_size": 64}, 64, 130 * 64)])
+def test_stats_reports_backend_page_size(pools, expected, expected_ctx):
     from freetoken.server.stats import StatsTracker, build_stats
 
     tracker = StatsTracker()
@@ -120,6 +121,8 @@ def test_stats_reports_backend_page_size(pools, expected):
     state = SimpleNamespace(stats=tracker, config=config, cache_pools=pools)
     doc = build_stats(state, 0, 0)
     assert doc["kv"] == {"used_pages": 0, "total_pages": 130, "page_size": expected}
+    # The model card's ctx is the serving cap: the live pool snapshot bounds the ceiling.
+    assert doc["model"]["ctx"] == expected_ctx
 
 
 def test_non_stream_records_the_request_with_real_token_totals():

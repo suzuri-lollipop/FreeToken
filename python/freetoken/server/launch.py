@@ -20,9 +20,14 @@ def _report_startup_error(ack_queue: mp.Queue, exc: BaseException) -> None:
     """Tell the parent WHY this worker is dying — push an ("error", reason) ack before it exits,
     so the supervisor reports the real cause (e.g. a config ValueError) instead of the generic
     "backend worker … exited during load". Best-effort and flushed (close + join_thread), since
-    the process is about to terminate; a failure to report must never mask the original error."""
+    the process is about to terminate; a failure to report must never mask the original error.
+
+    A ValueError is a deterministic config refusal (bad flag, KV pin over budget, unsupported
+    geometry): the same args fail the same way on every rebuild, so it is tagged "fatal" and
+    the supervisor takes the serve down instead of retrying — the launcher sees the exit."""
     try:
-        ack_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+        tag = "fatal" if isinstance(exc, ValueError) else "error"
+        ack_queue.put((tag, f"{type(exc).__name__}: {exc}"))
         ack_queue.close()
         ack_queue.join_thread()
     except Exception:  # noqa: BLE001 -- reporting is a nicety; never shadow the real exception

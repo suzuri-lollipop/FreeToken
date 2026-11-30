@@ -82,9 +82,21 @@ def test_generic_kv_cost_and_solve_parity():
     assert per_page == 2 * 64 * 2 * 2 * 2 * config.page_size
     fixed = 0  # uniform slab: no fixed tier
     assert MHAKVCache.kv_cost(config) == (per_page, fixed, config.page_size, 0)
-    # solve = (available - fixed) // per_page, override wins verbatim
+    # solve = (available - fixed) // per_page; a fitting override wins verbatim
     assert MHAKVCache.solve_num_pages(config, available_memory=per_page * 100 + fixed) == 100
-    assert MHAKVCache.solve_num_pages(_generic_config(num_page_override=7), 0) == 7
+    assert MHAKVCache.solve_num_pages(_generic_config(num_page_override=7), per_page * 7 + fixed) == 7
+    # an oversized override is refused at startup with the largest fitting pin: allocating
+    # it would eat the activation headroom and OOM on the first prefill, not at boot
+    with pytest.raises(ValueError, match="largest fitting pin is 64 tokens"):
+        MHAKVCache.solve_num_pages(_generic_config(num_page_override=100), per_page * 4 + fixed)
+    with pytest.raises(ValueError, match="largest fitting pin is 0 tokens"):
+        MHAKVCache.solve_num_pages(_generic_config(num_page_override=7), 0)
+    # --moe-cache-auto reserved the pin in the expert plan already (an impossible pin fails
+    # there); the measured budget's plan-vs-allocation drift is headroom's job, so the pin
+    # is honored here instead of spiraling down on every retry
+    auto_cfg = _generic_config(num_page_override=7)
+    auto_cfg.moe_cache_auto = True
+    assert MHAKVCache.solve_num_pages(auto_cfg, 0) == 7
     assert MHAKVCache.min_kv_tokens(config) == config.page_size
 
 
@@ -120,6 +132,22 @@ def test_dsv4_kv_cost_and_floor_parity():
     # an explicit --num-pages below the window working-set floor is a config-time error
     with pytest.raises(ValueError, match="window working-set floor"):
         DSV4PagedKVCache.solve_num_pages(_dsv4_config(num_page_override=1), 0)
+
+    # ... and so is a pin above the startup KV budget, with the largest fitting anchor
+    from freetoken.kvcache.dsv4.v4_cost_model import dsv4_solve_num_pages
+
+    budget = per_page * (floor + 10) + fixed
+    fit = dsv4_solve_num_pages(
+        budget, config.model_config.dsv4_args, _dsv4_swa_ratio(config),
+        floor_win_pages=floor, P=P, n_scratch=config.max_running_req + 1,
+    )
+    over = fit.full_token // P - 1 + 100
+    with pytest.raises(ValueError, match="over the startup budget"):
+        DSV4PagedKVCache.solve_num_pages(_dsv4_config(num_page_override=over), budget)
+    # auto-sizing reserved the pin in the expert plan: honored despite the measured drift
+    auto_cfg = _dsv4_config(num_page_override=over)
+    auto_cfg.moe_cache_auto = True
+    assert DSV4PagedKVCache.solve_num_pages(auto_cfg, budget) == over
 
 
 def test_startup_kv_budget_composition():

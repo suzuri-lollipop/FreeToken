@@ -236,6 +236,34 @@ class SlotTracker:
             }
 
 
+def serving_context_length(state: Any) -> int:
+    """The longest request (prompt + output) the scheduler admits right now: the model
+    ceiling capped by the live KV pool, minus the provisional rows a spec decode step
+    reserves (the engine's _seq_limits). Metadata routes publish this, not the trained
+    ceiling alone: an agent budgeting against a 1M checkpoint ceiling on a server launched
+    with a 256K --num-tokens pool gets context_length_exceeded mid-run. 0 when unknown."""
+    cfg = getattr(state, "config", None)
+    ceiling = int(getattr(cfg, "max_seq_len", 0) or 0)
+    if ceiling <= 0:
+        return 0
+    pools = getattr(state, "cache_pools", None) or {}
+    last = getattr(state, "last_rebuild", None) or {}
+    page_size = int(pools.get("page_size", 0) or getattr(cfg, "page_size", 1) or 1)
+    # Most-recent truth first, like cache_geometry: the last rebuild's result, else the
+    # readiness meta's allocated pool, else the running reply snapshot.
+    num_pages = int(last.get("num_pages") or pools.get("num_pages", 0)
+                    or getattr(getattr(state, "stats", None), "kv_total_pages", 0) or 0)
+    if num_pages <= 0:
+        # Pool not allocated yet (loading) or an engine without meta: the requested budget.
+        req_tokens = getattr(cfg, "num_token_override", None)
+        num_pages = (int(req_tokens) // page_size if req_tokens
+                     else int(getattr(cfg, "num_page_override", None) or 0))
+    if num_pages <= 0:
+        return ceiling  # auto budget: unknown until the readiness meta arrives
+    rows = int(getattr(cfg, "decode_rows_per_req", 1) or 1)
+    return max(1, min(ceiling, num_pages * page_size) - (rows - 1))
+
+
 def build_metrics_blocks(state: Any) -> dict:
     """The engine / live / history / time blocks of GET /metrics, in basalt's shape (the
     launcher's Strata-family relay reads exactly these). Never raises: a bare state reports
@@ -243,7 +271,7 @@ def build_metrics_blocks(state: Any) -> dict:
     cfg = getattr(state, "config", None)
     stats = getattr(state, "stats", None)
     model = getattr(cfg, "served_model_name", None) or ""
-    n_ctx = int(getattr(cfg, "max_seq_len", 0) or 0)
+    n_ctx = serving_context_length(state)
     engine = {"model": model, "model_label": model, "max_context": n_ctx}
     slots = getattr(stats, "slots", None)
     if slots is None:

@@ -189,6 +189,15 @@ def _nonpool_overhead_bytes(device_total: int, cuda_free: int, cross_rank_min_fr
     return max(0, min(device_total - cuda_free, cross_rank_min_free))
 
 
+def _inkling2_chunk_cap(per_token: int, headroom: int, current: int) -> int:
+    """Largest prefill chunk (1024-multiple, floor 1024) whose activations fit the headroom;
+    never grows ``current``. ``per_token`` prices the attention-side terms; the measured
+    whole peak runs ~1.7x that (MoE intermediates, allocator retention), so the chunk may
+    claim 2/5 of the headroom and the rest stays for graphs and fragmentation."""
+    cap = max(1024, headroom * 2 // 5 // per_token) // 1024 * 1024
+    return min(current, cap)
+
+
 _VRAM_MARGIN_GIB_DEFAULT = 2.0
 _VRAM_MARGIN_ENV = "FREETOKEN_VRAM_START_MARGIN_GIB"
 _VRAM_OVERCOMMIT_ENV = "FREETOKEN_VRAM_ALLOW_OVERCOMMIT"
@@ -1385,9 +1394,10 @@ class Engine:
             nonpool_overhead_bytes=self._nonpool_overhead_floor,
             weights_bytes=self._weights_bytes,
         )
-        kv_pages = self._pool_cls.solve_num_pages(
-            config, available - desired * per_slot
-        )
+        # This path only runs with a KV pin (guarded above), and the pin is what KV init
+        # allocates; read it directly so solve_num_pages' budget refusal cannot fire on
+        # the hypothetical reduced budget this split is priced from.
+        kv_pages = config.num_page_override
         cache_per_page = self._pool_cls.kv_cost(config)[0]
         poolable = available - kv_pages * cache_per_page
         try:
@@ -3902,6 +3912,32 @@ def _adjust_config(config: EngineConfig):
             )
         override("moe_prefill_overlap", False)
         override("decode_fetch_overlap", False)
+        # A chunk's activations scale with its tokens: the rel-bias table alone is
+        # nh x (extent+1) fp32 per token, plus short-conv windows, fp32 residuals and MoE
+        # intermediates (measured ~1.7x the attention-side terms, ~2.3 GiB at 8192 tokens
+        # on Mini). Cap the chunk inside the (1 - memory_ratio) headroom the budget
+        # promises, or the first long prompt OOMs the scheduler.
+        args = model_config.inkling2_args
+        per_token = (
+            args.num_qo_heads * (max(args.rel_extent, args.sliding_window) + 1) * 4
+            + 2 * args.hidden_size * args.conv_kernel * 2
+            + 2 * args.hidden_size * 4
+            + (2 * args.num_qo_heads * args.head_dim
+               + 2 * args.num_kv_heads * args.head_dim
+               + args.num_qo_heads * args.d_rel) * 2
+        )
+        ratio = getattr(config, "memory_ratio", None)
+        if ratio is not None and torch.cuda.is_initialized():
+            total = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+            headroom = int((1.0 - ratio) * total)
+            current = getattr(config, "max_extend_tokens", 8192)
+            cap = _inkling2_chunk_cap(per_token, headroom, current)
+            if cap < current:
+                logger.warning_rank0(
+                    f"inkling2_loop: prefill chunk {current} -> {cap} tokens to keep its "
+                    f"activations inside the {mem_GB(headroom)} headroom at memory_ratio={ratio:g}"
+                )
+                override("max_extend_tokens", cap)
 
     # layer-split P2P over NCCL is CUDA-graph capturable; the gloo fallback is not, and
     # is gated after _init_communication builds (or declines) the split P2P group

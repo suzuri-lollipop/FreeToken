@@ -220,9 +220,11 @@ class FrontendManager:
     rebuild_futures: Dict[str, asyncio.Future] = field(default_factory=dict)
     # /v1/cache/flush waiters by request_id; the scheduler owns the deadline, so there is no HTTP timeout.
     flush_futures: Dict[str, asyncio.Future] = field(default_factory=dict)
-    # Lifecycle gate. Starts "loading" (uvicorn binds before weights finish; the three
-    # API adapters 503 until this flips) -> "serving" once all workers ack ready ->
-    # "rebuilding"/"failed" for runtime cache rebuilds.
+    # Lifecycle gate. Starts "loading" -> "serving" once all workers ack ready ->
+    # "rebuilding"/"failed" for runtime cache rebuilds. In serve mode the API port is not
+    # bound until this first flips to "serving" (model-first startup), so "loading" is
+    # observable over HTTP only during a revive or in shell mode; the three API adapters
+    # 503 until the gate flips back.
     maintenance_state: str = "loading"
     last_rebuild: Dict[str, Any] | None = None
     load_progress: Any = None
@@ -232,6 +234,10 @@ class FrontendManager:
     # Set when a backend worker dies (startup OR post-ready). /health reports status "error"
     # with this message; the API gate already blocks new work via maintenance_state="failed".
     fatal_error: str | None = None
+    # Latched only by a fatal startup config refusal (supervisor on_fatal): after the graceful
+    # stop the serve exits NON-ZERO, so a launcher watching the process records a failure
+    # (rc==0 reads as a clean exit). A user stop or a revived runtime crash never sets it.
+    config_refusal_exit: bool = False
     # Runtime metrics for /v1/stats: throughput sliding window + last-known kv/mamba/vram
     # snapshot, fed from every UserReply in listen().
     stats: Any = None
@@ -1289,9 +1295,10 @@ def _serve_and_run_shell(host: str, port: int, api_key: str | None) -> None:
     thread.start()
     _install_shell_stop_handlers()
     try:
-        # The engine is still loading here (uvicorn binds first, by design): the client waits on
-        # /health and echoes the same load progress the desktop app polls for. A ^C during that
-        # wait is a stop, not a crash -- exit through the teardown below, not a traceback.
+        # The engine is still loading here (shell mode binds early, by design -- serve mode
+        # binds only after ready): the client waits on /health and echoes the same load
+        # progress the desktop app polls for. A ^C during that wait is a stop, not a crash --
+        # exit through the teardown below, not a traceback.
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(run_shell(origin, connect_grace=30.0, api_key=api_key))
     finally:
@@ -1307,6 +1314,11 @@ def _serve_and_run_shell(host: str, port: int, api_key: str | None) -> None:
 def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_shell: bool) -> None:
     """
     Run the frontend API server (FastAPI + uvicorn) and wire it to the tokenizer process via ZMQ.
+
+    Serve mode is model-first: the API port binds only after the backend's first ready ack, so
+    a launcher watching the port reads "closed = starting, open = serving", and a startup that
+    fails terminally exits non-zero without ever binding. Shell mode binds early instead (its
+    TUI renders loading progress from /health).
 
     Args:
         config: Server configuration (host/port, ZMQ IPC addresses, etc).
@@ -1376,7 +1388,18 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
 
     frozen_watch = FrozenEngine(ENGINE_STALL_S)
 
+    # Model-first startup: the API port binds only after the engine's first ready ack, so a
+    # launcher watching the port reads "closed = still starting, open = serving". The supervisor
+    # thread settles this event on that first ready OR on a startup failure it will not recover
+    # from; startup_ok latches which of the two happened. Written only on the supervisor thread
+    # and never cleared, so the main thread's read after the wait is stable.
+    startup_settled = threading.Event()
+    startup_ok = False
+
     def _on_ready() -> None:
+        nonlocal startup_ok
+        startup_ok = True
+        startup_settled.set()
         # A stop requested while weights were loading has already sealed admission.  The backend
         # may finish its ready handshake before SIGTERM arrives; never reopen that gate after the
         # daemon has received a final accounting snapshot.
@@ -1419,7 +1442,25 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         # Then take the whole serve down (see _exit_after_backend_death). Shell mode is excluded:
         # a person is sitting at that TUI, the API is theirs alone, and its stop path is ^C.
         if not run_shell:
-            _exit_after_backend_death(BACKEND_DEATH_EXIT_GRACE_S)
+            if startup_ok:
+                _exit_after_backend_death(BACKEND_DEATH_EXIT_GRACE_S)
+            else:
+                # Restarts are off and the engine never came up: wake the startup wait to exit
+                # without ever binding the API port, so the launcher records a failure instead
+                # of a serve that answers 503 forever.
+                startup_settled.set()
+
+    def _config_refusal_exit(reason: str) -> None:
+        # Stop uvicorn WITHOUT a signal: a signal-triggered stop is re-raised after the
+        # graceful shutdown (uvicorn capture_signals) and kills the process with 128+signum
+        # before the non-zero exit below can run. should_exit returns normally; the launcher
+        # reads rc==1 as a failure (rc==0 reads as a clean exit). Nothing is in flight to
+        # drain: the gate never opened on a startup refusal.
+        _GLOBAL_STATE.config_refusal_exit = True
+        server.should_exit = True
+        # Before the API has bound (model-first startup), also wake the startup wait: it exits
+        # without running uvicorn at all. After the bind, should_exit above does the stopping.
+        startup_settled.set()
 
     def _revive_backend(reason: str, attempt: int):
         """Tear the dead worker set down and start it again with the same callback the process
@@ -1483,6 +1524,11 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
             "state": "give_up",
             "retry_in_s": None,
         }
+        if not startup_ok:
+            # The engine never came up and the revive tries are spent. The port never bound,
+            # so no request can ever ask for another round: waiting here would hang the
+            # process at "starting" forever. Exit non-zero instead (the startup wait reaps).
+            startup_settled.set()
 
     def _frozen_engine() -> str | None:
         state = _GLOBAL_STATE
@@ -1526,15 +1572,23 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         _GLOBAL_STATE.stats.set_slots_total(int(meta.pop("max_running_req", 0) or 0))
         _GLOBAL_STATE.unit_bytes = meta
 
-    # Early-bind: supervise the backend on a daemon thread so uvicorn can bind
-    # immediately and /health can report loading progress. Shell mode wants exactly the same
-    # thing -- its client waits on /health and renders that progress -- so both paths share
-    # this supervisor; only who runs uvicorn differs.
+    # Built before the supervisor thread so a fatal config refusal can stop it through
+    # should_exit (a signal stop would be re-raised by uvicorn and mask the non-zero exit).
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
+
+    # Supervise the backend on a daemon thread (readiness drain, liveness watch, revive).
+    # Serve mode waits for the first ready below before binding uvicorn; shell mode binds
+    # early instead -- its TUI renders loading progress from /health -- so both paths share
+    # this supervisor; only who runs uvicorn, and when, differs.
     threading.Thread(
         target=run_backend_supervisor,
         args=(handle, _GLOBAL_STATE.load_progress, _on_ready),
         kwargs={
             "on_failure": _on_failure,
+            # A fatal config refusal ends the serve with a non-zero exit so the launcher's
+            # process watch records the failure; shell mode keeps its TUI (same exclusion as
+            # the exit path in _on_failure).
+            "on_fatal": None if run_shell else _config_refusal_exit,
             "on_meta": _on_meta,
             # uvicorn's lifespan shutdown sets this on SIGINT/SIGTERM, so the workers'
             # expected exit during stop is not reported as a crash.
@@ -1556,5 +1610,32 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
     if run_shell:
         _serve_and_run_shell(host, port, config.api_key)
         return
+
+    # Model-first: block until the engine is ready (or startup fails terminally) before the
+    # API port exists, so a launcher probing the port tells starting from serving. uvicorn
+    # has not installed its signal handlers yet, so a stop during the load is ours to handle:
+    # flag the orderly stop (the supervisor then reads the workers' exits as expected), tear
+    # the workers down, and leave.
+    def _stop_while_loading(signum, frame) -> None:
+        _SHUTTING_DOWN.set()
+        _terminate_backend_workers(_GLOBAL_STATE.backend_processes)
+        raise SystemExit(0)
+
+    previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    for sig in previous_handlers:
+        signal.signal(sig, _stop_while_loading)
+    try:
+        startup_settled.wait()
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+    if not startup_ok:
+        logger.error("Backend failed to start; exiting without binding %s:%s", host, port)
+        _SHUTTING_DOWN.set()
+        _terminate_backend_workers(_GLOBAL_STATE.backend_processes)
+        _reap_backend_workers(_GLOBAL_STATE.backend_processes)
+        raise SystemExit(1)
     # uvicorn stays on the main thread (signal handling unchanged); ^C reaches the worker group.
-    uvicorn.run(app, host=host, port=port)
+    server.run()
+    if _GLOBAL_STATE.config_refusal_exit:
+        raise SystemExit(1)
