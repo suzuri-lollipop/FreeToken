@@ -15,7 +15,7 @@ from typing import Any
 
 from freetoken.utils import init_logger
 
-from .slots import SlotTracker
+from .slots import SlotTracker, serving_context_length
 
 logger = init_logger(__name__)
 
@@ -156,8 +156,9 @@ class StatsTracker:
                     logger.exception("metrics history sampler failed; history stops updating")
 
 
-def derive_model_card(config: Any) -> dict:
-    """attn enum + moe bool + ctx from the model config; input_modalities is what the API accepts right now."""
+def derive_model_card(config: Any, ctx: int | None = None) -> dict:
+    """attn enum + moe bool + ctx from the model config; input_modalities is what the API accepts right now.
+    ctx overrides the trained ceiling with the serving cap (serving_context_length) when known."""
     mc = config.model_config
     if getattr(mc, "has_linear_attention", False):
         attn = "hybrid_linear"
@@ -167,7 +168,7 @@ def derive_model_card(config: Any) -> dict:
         attn = "mha"
     return {
         "id": config.served_model_name,
-        "ctx": config.max_seq_len,
+        "ctx": ctx or config.max_seq_len,
         "attn": attn,
         "moe": bool(getattr(mc, "is_moe", False)),
         "input_modalities": ["text", *sorted(config.served_modalities)],
@@ -216,7 +217,7 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
     )
     return {
         "instance_id": getattr(state, "instance_id", None),
-        "model": derive_model_card(config),
+        "model": derive_model_card(config, serving_context_length(state) or None),
         "uptime_s": uptime_s,
         "kv": kv,
         "mamba": mamba,

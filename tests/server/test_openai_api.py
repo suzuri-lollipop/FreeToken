@@ -572,6 +572,27 @@ def test_models_route_publishes_the_model_context_length():
     assert card["max_model_len"] == 262144
     assert card["context_length"] == 262144
 
+    # A 256K --num-tokens pool under a 1M checkpoint ceiling publishes the serving cap:
+    # an agent budgeting compaction against the trained 1M would be refused past the pool.
+    state.config.max_seq_len = 1048576
+    state.cache_pools = {"num_pages": 262144, "page_size": 1}
+    card = TestClient(app).get("/v1/models").json()["data"][0]
+    assert card["max_model_len"] == 262144 and card["context_length"] == 262144
+
+    # A rebuild that shrinks the pool moves the published cap with it.
+    state.last_rebuild = {"num_pages": 131072}
+    card = TestClient(app).get("/v1/models").json()["data"][0]
+    assert card["context_length"] == 131072
+
+    # Before the readiness meta arrives, the requested --num-tokens budget already caps it.
+    loading = FakeState([])
+    loading.config.max_seq_len = 1048576
+    loading.config.num_token_override = 262144
+    app2 = FastAPI()
+    register_openai_routes(app2, lambda: loading, lambda: {})
+    card = TestClient(app2).get("/v1/models").json()["data"][0]
+    assert card["context_length"] == 262144
+
 
 async def _collect(generator):
     return [chunk async for chunk in generator]

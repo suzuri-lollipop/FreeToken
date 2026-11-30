@@ -86,13 +86,33 @@ class BaseKVCachePool(ABC):
     def solve_num_pages(cls, config, available_memory: int) -> int:
         """Largest usable page count fitting ``available_memory`` (bytes measured by the
         engine: memory_ratio x baseline free minus resident weights and any sibling pool's
-        fixed cost), honoring ``config.num_page_override``."""
+        fixed cost), honoring ``config.num_page_override``. An override above the budget is
+        refused here: allocated, it would eat the (1 - memory_ratio) headroom CUDA graphs
+        and prefill activations need, and die on the first request instead of at startup.
+        Exception: --moe-cache-auto already reserved the pin in the expert plan, so the
+        measured drift at this point is the headroom's to absorb, not a refusal."""
         cache_per_page, fixed_cache_size, _, _ = cls.kv_cost(config)
         num_pages = config.num_page_override
         if num_pages is None:
             num_pages = (available_memory - fixed_cache_size) // cache_per_page
-        assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
         real_kv_size = num_pages * cache_per_page + fixed_cache_size
+        # --moe-cache-auto already reserved this pin in the expert plan (and refuses an
+        # impossible pin there); the measured budget here carries plan-vs-allocation drift
+        # the headroom absorbs, so re-checking would spiral the pin down on every retry.
+        if (
+            config.num_page_override is not None
+            and not getattr(config, "moe_cache_auto", False)
+            and real_kv_size > available_memory
+        ):
+            fit_pages = max(0, (available_memory - fixed_cache_size) // cache_per_page)
+            raise ValueError(
+                f"--num-tokens/--num-pages pin of {num_pages * config.page_size} tokens needs "
+                f"{mem_GB(real_kv_size)} of KV, over the startup budget {mem_GB(available_memory)}; "
+                f"the largest fitting pin is {fit_pages * config.page_size} tokens. Lower "
+                "--num-tokens/--num-pages, raise --memory-ratio, or free GPU memory: the pin "
+                "must leave the (1 - memory_ratio) headroom for CUDA graphs and activations."
+            )
+        assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
         logger.info(
             f"Allocating {num_pages * config.page_size} tokens for KV cache, "
             f"K + V = {mem_GB(real_kv_size)}"

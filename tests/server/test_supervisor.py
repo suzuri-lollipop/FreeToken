@@ -98,6 +98,79 @@ def test_drain_ready_raises_the_real_reason_from_an_error_ack():
     assert "q4_0" in str(exc.value)
 
 
+def test_startup_error_tags_value_errors_fatal():
+    """The worker side of the protocol: a startup ValueError is a deterministic config refusal
+    (same args fail identically on every rebuild) -> "fatal"; anything else stays revivable."""
+    import queue
+
+    from freetoken.server.launch import _report_startup_error
+
+    q: "queue.Queue" = queue.Queue()
+    _report_startup_error(q, ValueError("pin over the startup budget"))
+    assert q.get_nowait() == ("fatal", "ValueError: pin over the startup budget")
+    _report_startup_error(q, RuntimeError("cuda error"))
+    assert q.get_nowait() == ("error", "RuntimeError: cuda error")
+
+
+def test_fatal_refusal_skips_revive_and_fires_on_fatal():
+    """A "fatal" refusal must NOT rebuild (each attempt re-loads the weights into the same
+    error and then idles at 503, which a launcher watching the process never sees end):
+    on_failure reports the cause, on_fatal fires once so the serve exits, and the supervisor
+    returns without calling revive."""
+    import queue
+
+    reason = "ValueError: --num-tokens pin over the startup budget"
+    q: "queue.Queue" = queue.Queue()
+    q.put(("fatal", reason))
+    handle = BackendHandle(ack_queue=q, processes=[], expected_acks=1)
+    seen: dict = {}
+
+    def _revive(r, attempt):
+        seen.setdefault("revive", []).append(attempt)
+        return handle
+
+    run_backend_supervisor(
+        handle,
+        LoadProgress(),
+        on_ready=lambda: seen.setdefault("ready", True),
+        on_failure=lambda m: seen.setdefault("failure", m),
+        on_fatal=lambda m: seen.setdefault("fatal", m),
+        revive=_revive,
+        poll=0.01,
+    )
+    assert "ready" not in seen and "revive" not in seen
+    assert seen["failure"] == reason and seen["fatal"] == reason
+
+
+def test_drain_ready_picks_up_a_fatal_ack_still_in_flight():
+    """The worker died before its ack drained: the pending-error poll must surface the fatal
+    tag too, not downgrade it to a generic (revivable) death."""
+    import queue
+
+    from freetoken.server.supervisor import WorkerDied
+
+    class DeadProc:
+        name = "freetoken-TP0-scheduler"
+
+        def is_alive(self) -> bool:
+            return False
+
+    q: "queue.Queue" = queue.Queue()
+    q.put(("fatal", "ValueError: bad geometry"))
+    handle = BackendHandle(ack_queue=q, processes=[DeadProc()], expected_acks=1)
+    calls = {"n": 0}
+
+    def get(timeout):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _Empty()  # first poll misses; the death check opens the pending-error window
+        return q.get(timeout=timeout)
+
+    with pytest.raises(WorkerDied) as exc:
+        drain_ready(handle, LoadProgress(), get=get)
+    assert exc.value.fatal and "bad geometry" in exc.value.message
+
+
 def test_supervisor_reports_the_worker_error_reason_via_on_failure():
     """End to end: an ("error", reason) ack from a dying worker reaches on_failure verbatim, so
     the desktop failure modal shows the actionable cause instead of "exited during load"."""
