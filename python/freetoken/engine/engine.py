@@ -1872,6 +1872,9 @@ class Engine:
             # GGUF layers keep their own ggml types, so the cache reads each layer's layout off its banks
             layout = None if method.kind is QuantKind.GGUF else method.layout()
             max_slots = method.slot_limit()
+        gguf_banks = (method is not None and method.kind is QuantKind.GGUF) or (
+            layer_methods is not None and any(m.kind is QuantKind.GGUF for m in layer_methods)
+        )
         if (
             not config.moe_prefill_hit_d2d
             and config.moe_prefill_overlap
@@ -1934,10 +1937,23 @@ class Engine:
                 )
             ) from exc
         cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
+        # Touched-only staging gathers PER ROW, which GGUF banks cannot serve: their rows
+        # are packed ggml blocks whose width differs per layer, and the gather staged rows
+        # the GEMM read as garbage (Qwen4-35B-A3B answered token 0 to every prompt, NaN
+        # logits). Isolated on one file at one cache size, overlap and hit-D2D both on:
+        # touched-only gave "!!!!!!", FREETOKEN_ONDEMAND_PREFILL_MAX=0 gave "Paris". So
+        # only this path is excluded -- the double buffer and the hit/miss split stay.
+        ondemand_gguf = os.getenv("FREETOKEN_ONDEMAND_PREFILL_GGUF", "0") == "1"
+        if gguf_banks and not ondemand_gguf and (cache.prefill_overlap or cache._unpinned_layers):
+            logger.info_rank0(
+                "MoE touched-only prefill staging skipped for GGUF expert banks "
+                "(packed ggml rows); streaming whole layers instead"
+            )
         if (
             (cache.prefill_overlap or cache._unpinned_layers)
             and cache._copy_fused_ok
             and self.device.type == "cuda"
+            and not (gguf_banks and not ondemand_gguf)
         ):
             # Touched-only staging for prefill chunks: skewed routing means a ~150-token
             # chunk selects ~30% of a layer's experts, so gathering just those (hits D2D,

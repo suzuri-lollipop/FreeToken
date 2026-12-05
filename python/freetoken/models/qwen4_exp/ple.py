@@ -1,9 +1,9 @@
-"""Per-Layer Embedding (PLE) for Qwen3.8-Flash-Next: hashed n-gram features injected at layer 1.
+"""Per-Layer Embedding (PLE) for the Qwen4 family: hashed n-gram features injected at layer 1.
 
 HF reference: ``Qwen4ExpTextNGramEmbedding`` (modeling_qwen4_exp.py:1018) and
 ``Qwen4ExpTextPLELayer`` (:1117). Per token::
 
-    E = table[hash(ngram)]                       # 16 heads (8 x 2-gram, 8 x 3-gram) x 160 -> 2560
+    E = table[hash(ngram)]                       # (ngram_size-1)*heads_per_ngram heads x ngram_head_dim -> ple_embed_dim
     K = norm_key(key_proj(E)).view(hc, hidden)   # V = value_proj(E) [hidden]
     Q = norm_query(R).view(hc, hidden)
     u = <K_i, Q_i> / sqrt(hidden)                # per stream
@@ -11,7 +11,7 @@ HF reference: ``Qwen4ExpTextNGramEmbedding`` (modeling_qwen4_exp.py:1018) and
     D = U + silu(conv1d(norm_conv(U)))           # depthwise, kernel 4, dilation ngram_size
     R += D                                       # before the attention hyper-connection mix
 
-The table is the 47.7 GiB FP8 n-gram store: ``PinnedUVATable`` keeps it in pinned host memory and
+The table is a multi-GiB FP8 n-gram store: ``PinnedUVATable`` keeps it in pinned host memory and
 gathers rows over UVA, optionally started early on a side stream (``PLELayer.start_prefetch``).
 ``GpuResidentTable`` is the small-table oracle the pinned backend is diffed against.
 """

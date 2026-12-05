@@ -17,9 +17,14 @@ from freetoken.models.config import (
 from freetoken.models.qwen3_vl.config import parse_vision_config
 
 
+# The Qwen4 releases this package serves: Qwen3.8-Flash-Next (qwen4_exp) and Qwen4-35B-A3B
+# (qwen4_moe, whose transformers classes are Qwen4Exp subclasses with the same forward).
+QWEN4_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
+
+
 @dataclass(frozen=True)
 class Qwen4ExpArgs:
-    """Qwen3.8-Flash-Next geometry beyond the generic ModelConfig fields (ModelConfig.qwen4_args)."""
+    """Qwen4 decoder geometry beyond the generic ModelConfig fields (ModelConfig.qwen4_args)."""
 
     hidden_size: int
     # Hyper-connections: every layer reads/writes hc_count residual streams [T, hc_count*hidden].
@@ -297,6 +302,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
 __all__ = [
     "PLE_CONV_STATE",
     "PLE_NGRAM_STATE",
+    "QWEN4_MODEL_TYPES",
     "Qwen4ExpArgs",
     "extend_config_for_mtp",
     "parse_config",
@@ -312,9 +318,9 @@ def extend_config_for_mtp(config: ModelConfig) -> ModelConfig:
     so appending the id sizes the extra QSA layer everywhere with no further plumbing.
     The MTP head carries no GDN layer, so the linear group is untouched.
     """
-    if config.model_type != "qwen4_exp":
+    if config.model_type not in QWEN4_MODEL_TYPES:
         raise ValueError(
-            f"--speculative mtp is qwen4_exp-only for now (model_type={config.model_type})"
+            f"--speculative mtp is Qwen4-only for now (model_type={config.model_type})"
         )
     args = config.qwen4_args
     if args.mtp_num_layers != 1:

@@ -1,6 +1,8 @@
-"""Qwen3.8-Flash-Next (model_type qwen4_exp); image input rides on the shared Qwen VL tower.
+"""Qwen4 family (model_type qwen4_exp: Qwen3.8-Flash-Next; qwen4_moe: Qwen4-35B-A3B); image input rides on the shared Qwen VL tower.
 
-48 decoder layers on hc_count=4 hyper-connection residual streams R [T, 4*hidden]:
+Both checkpoints are the same decoder at different geometry (HF's Qwen4Moe* classes are
+Qwen4Exp* subclasses with the same forward): 40-48 decoder layers on hc_count=4
+hyper-connection residual streams R [T, 4*hidden]:
 embed -> repeat(1, 4) -> [PLE at zero-based layer 1] -> per layer attn_hc.mix -> (GDN | QSA) -> attn_hc.combine -> mlp_hc.mix -> MoE -> mlp_hc.combine -> top-level mixer.mix -> lm_head.
 Layer contract: forward(R [T, 4*hidden], batch) -> R' [T, 4*hidden].
 

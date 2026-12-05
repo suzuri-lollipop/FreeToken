@@ -1,6 +1,8 @@
 """Qwen3.8-Flash-Next from a llama.cpp ``qwen4exp`` GGUF: config from the GGUF metadata, tensor names, and the converter's transforms undone.
 
 The llama.cpp converter (conversion/qwen.py, conversion/qwen4exp.py) stores every zero-centred norm as ``w + 1``, ``A_log`` as ``-exp(A_log)``, the squeezed conv kernels, the indexer projection split into q and k, and the GDN value heads in tiled order (k-head minor). Row reorders are undone on the packed bytes; ``ssm_out`` keeps its tiled columns and the GDN layer permutes its input instead (``Qwen4ExpArgs.gdn_out_heads_tiled``).
+
+The converter also merges projection pairs into one ``[a | b]`` tensor when both matmuls read the same input (llama.cpp keeps the split form optional): ``attn_qkv_gate`` = qkv|z, ``ssm_beta_alpha`` = beta|alpha, and ``hc_*_down_inject`` = the HC down projection with the block-inject rows. Both layouts are read.
 """
 
 from __future__ import annotations
@@ -72,7 +74,24 @@ _TOP_LEAVES: dict[str, tuple[str, ...]] = {
     "model.language_model.hyper_connection_mixer.input_mix_weight_down": ("output_hc_down",),
     "model.language_model.hyper_connection_mixer.input_mix_weight_up": ("output_hc_up",),
 }
+# Modules newer converters write as one merged tensor, and the split name that same half
+# carries in an older file (attn_qkv_gate = attn_qkv | attn_gate, ssm_beta_alpha =
+# ssm_beta | ssm_alpha, hc_*_down_inject = hc_*_down | hc_*_inject).
+_MERGED_LEAVES: dict[str, tuple[str, str]] = {
+    "linear_attn.in_proj_qkv": ("attn_qkv_gate", "attn_qkv"),
+    "linear_attn.in_proj_z": ("attn_qkv_gate", "attn_gate"),
+    "linear_attn.in_proj_b": ("ssm_beta_alpha", "ssm_beta"),
+    "linear_attn.in_proj_a": ("ssm_beta_alpha", "ssm_alpha"),
+    "attn_hyper_connection.input_mix_weight_down": ("hc_attn_down_inject", "hc_attn_down"),
+    "attn_hyper_connection.block_inject_weight": ("hc_attn_down_inject", "hc_attn_inject"),
+    "mlp_hyper_connection.input_mix_weight_down": ("hc_ffn_down_inject", "hc_ffn_down"),
+    "mlp_hyper_connection.block_inject_weight": ("hc_ffn_down_inject", "hc_ffn_inject"),
+}
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
+
+
+def _has(tensors: dict[str, int], name: str) -> bool:
+    return name in tensors or f"{name}.weight" in tensors
 
 
 def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
@@ -82,7 +101,12 @@ def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
     m = _LAYER_RE.match(name)
     if m is None:
         return ()
-    return tuple(f"blk.{m.group(1)}.{leaf}" for leaf in _LAYER_LEAVES.get(m.group(2), ()))
+    leaf = m.group(2)
+    if leaf in _MERGED_LEAVES:
+        merged, split = _MERGED_LEAVES[leaf]
+        name = merged if _has(tensors, f"blk.{m.group(1)}.{merged}") else split
+        return (f"blk.{m.group(1)}.{name}",)
+    return tuple(f"blk.{m.group(1)}.{part}" for part in _LAYER_LEAVES.get(leaf, ()))
 
 
 def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
@@ -92,8 +116,10 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
     # the PLE row sources read no weight scale, so refuse one instead of serving the table unscaled
     if "per_layer_token_embd.scale" in index:
         raise NotImplementedError(f"{shim.model_path}: a PLE table with a weight scale (per_layer_token_embd.scale) is not supported")
-    if index and "blk.0.hc_attn_down.weight" not in index:
-        raise NotImplementedError(f"{shim.model_path}: no decoder layer tensors (blk.0.hc_attn_down), e.g. an MTP-only draft GGUF")
+    if index and not ("blk.0.hc_attn_down.weight" in index or "blk.0.hc_attn_down_inject.weight" in index):
+        raise NotImplementedError(
+            f"{shim.model_path}: no decoder layer tensors (blk.0.hc_attn_down[_inject]), e.g. an MTP-only draft GGUF"
+        )
     md = shim.metadata
 
     def kv(key: str):
@@ -201,9 +227,16 @@ def iter_gguf_weights(
         return float_tensor(t(name)).float() - 1.0
 
     def hc(prefix: str, src: str) -> Iterator[tuple[str, torch.Tensor]]:
-        down, inject, up = (t(f"{src}_{p}") for p in ("down", "inject", "up"))
-        yield from fused(f"{prefix}.input_mix_weight_down_block_inject", [down, inject], [matrix(down), matrix(inject)],
-                         hidden * config.qwen4_args.hc_count, pad_to=16)
+        rows = hidden * config.qwen4_args.hc_count
+        if _has(index, f"{src}_down_inject"):
+            # converter-merged [down | inject]; the model reads the padded fused buffer either way
+            merged = t(f"{src}_down_inject")
+            yield from fused(f"{prefix}.input_mix_weight_down_block_inject", [merged], [matrix(merged)], rows, pad_to=16)
+        else:
+            down, inject = t(f"{src}_down"), t(f"{src}_inject")
+            yield from fused(f"{prefix}.input_mix_weight_down_block_inject", [down, inject], [matrix(down), matrix(inject)],
+                             rows, pad_to=16)
+        up = t(f"{src}_up")
         yield from fused(f"{prefix}.input_mix_weight_up", [up], [matrix(up)], config.qwen4_args.hc_lowrank)
         yield f"{prefix}.hc_norm.weight", norm(f"{src}_norm")
 
@@ -219,18 +252,37 @@ def iter_gguf_weights(
         if config.is_linear_layer(layer):
             la = f"{pre}.linear_attn"
             nk, dk = g.num_key_heads, g.key_head_dim
-            qkv, gate = t(f"{blk}.attn_qkv"), t(f"{blk}.attn_gate")
-            qkv_rows = matrix(qkv)
             v_start = 2 * nk * dk
-            qkv_rows = torch.cat([qkv_rows[:v_start], _untile(qkv_rows[v_start:], nk, g.value_head_dim)])
-            z_rows = _untile(matrix(gate), nk, g.value_head_dim)
-            beta_info, alpha_info = t(f"{blk}.ssm_beta"), t(f"{blk}.ssm_alpha")
-            beta, alpha = (_untile(matrix(i), nk, 1) for i in (beta_info, alpha_info))
-            if is_quantized(qkv.ggml_type) or is_quantized(gate.ggml_type):
-                yield from fused(f"{la}.in_proj_qkvz", [qkv, gate], [qkv_rows, z_rows], hidden)
-                yield from fused(f"{la}.in_proj_ba", [beta_info, alpha_info], [beta, alpha], hidden)
+            v_dim = g.num_value_heads * g.value_head_dim
+
+            def untiled_qkv(rows: torch.Tensor) -> torch.Tensor:
+                # q|k plain, v tiled k-head minor
+                return torch.cat([rows[:v_start], _untile(rows[v_start:], nk, g.value_head_dim)])
+
+            if _has(index, f"{blk}.attn_qkv_gate"):
+                merged = t(f"{blk}.attn_qkv_gate")
+                rows = matrix(merged)
+                qkv_parts, qkv_rows = [merged], [torch.cat([untiled_qkv(rows[: v_start + v_dim]),
+                                                           _untile(rows[v_start + v_dim:], nk, g.value_head_dim)])]
             else:
-                yield from fused(f"{la}.in_proj", [qkv, gate, beta_info, alpha_info], [qkv_rows, z_rows, beta, alpha], hidden)
+                qkv, gate = t(f"{blk}.attn_qkv"), t(f"{blk}.attn_gate")
+                qkv_parts = [qkv, gate]
+                qkv_rows = [untiled_qkv(matrix(qkv)), _untile(matrix(gate), nk, g.value_head_dim)]
+            n_v = g.num_value_heads
+            if _has(index, f"{blk}.ssm_beta_alpha"):
+                merged = t(f"{blk}.ssm_beta_alpha")
+                rows = matrix(merged)
+                ba_parts = [merged]
+                ba_rows = [torch.cat([_untile(rows[:n_v], nk, 1), _untile(rows[n_v:], nk, 1)])]
+            else:
+                beta_info, alpha_info = t(f"{blk}.ssm_beta"), t(f"{blk}.ssm_alpha")
+                ba_parts = [beta_info, alpha_info]
+                ba_rows = [_untile(matrix(i), nk, 1) for i in (beta_info, alpha_info)]
+            if any(is_quantized(i.ggml_type) for i in qkv_parts + ba_parts):
+                yield from fused(f"{la}.in_proj_qkvz", qkv_parts, qkv_rows, hidden)
+                yield from fused(f"{la}.in_proj_ba", ba_parts, ba_rows, hidden)
+            else:
+                yield from fused(f"{la}.in_proj", qkv_parts + ba_parts, qkv_rows + ba_rows, hidden)
             conv = float_tensor(t(f"{blk}.ssm_conv1d")).float()
             conv = torch.cat([conv[:v_start], _untile(conv[v_start:], nk, g.value_head_dim)])
             yield f"{la}.conv1d.weight", conv.unsqueeze(1)

@@ -12,6 +12,7 @@ for them; other checkpoints of the same architectures work too.
 | GLM-5.2 | [nvidia/GLM-5.2-NVFP4](https://huggingface.co/nvidia/GLM-5.2-NVFP4) |
 | GLM-4.7 | [nvidia/GLM-4.7-NVFP4](https://huggingface.co/nvidia/GLM-4.7-NVFP4) |
 | Qwen3.8-Flash-Next | [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8), [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4), [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) |
+| Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 | Qwen3.6 / Qwen3.5 MoE | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8)), [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4), [Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8)) |
 | Qwen3.8 / Qwen3.6 dense | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)), [RadixArk/Qwen3.8-27B-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4), [Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-27B-FP8)), [nvidia/Qwen3.6-27B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-27B-NVFP4) |
 | Qwen3-MoE | [Qwen/Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B) |
@@ -33,7 +34,7 @@ These llama.cpp architectures (`general.architecture`) are served:
 | GGUF architecture | Models |
 |---|---|
 | `qwen35moe`, `qwen35` | Qwen3.5 / Qwen3.6 MoE and dense, Qwen3.8 dense |
-| `qwen4exp` | Qwen3.8-Flash-Next |
+| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `qwen3moe`, `qwen3` | Qwen3 MoE and dense |
 | `qwen3vlmoe`, `qwen3vl` | Qwen3-VL |
 | `qwen2` | Qwen2, Qwen2.5 |
@@ -57,7 +58,7 @@ These families accept image input by default; pass `--text-model-only` to skip t
 | Family | Image tokens | `--image-min-tokens` / `--image-max-tokens` | `--mm-processor-kwargs` example |
 | --- | --- | --- | --- |
 | DeepSeek-V4.1-Flash (ViT tower, streamed under `--mm-encoder-weights host`) | one feature per 42x42 pixels, plus a learned row break per row and two delimiters; checkpoint cap 1024 total span tokens | maximum caps the entire span; minimum maps to a pixel-area floor before the cap; checkpoint minimum area is 544x544 | `{"max_image_tokens": 512, "min_pixels": 295936}` |
-| Qwen3.6 (both variants, every listed weight format), Qwen3.8-Flash-Next, Qwen3-VL | one token per 32x32 pixels of the resized image, dynamic resolution | pixel areas in `size.shortest_edge` / `longest_edge`; checkpoint defaults 64 to 16384 tokens | `{"size": {"longest_edge": 1048576}}` |
+| Qwen3.6 (both variants, every listed weight format), Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3-VL | one token per 32x32 pixels of the resized image, dynamic resolution | pixel areas in `size.shortest_edge` / `longest_edge`; checkpoint defaults 64 to 16384 tokens | `{"size": {"longest_edge": 1048576}}` |
 | Gemma-4 26B-A4B, 31B (`gemma4`: ViT tower, streamed under `--mm-encoder-weights host`) | one of the soft-token budgets 70 / 140 / 280 / 560 / 1120, every image scaled to its budget as far as the aspect ratio allows | the maximum picks the largest budget within it, below 70 is refused at start-up; the minimum has no effect | `{"max_soft_tokens": 1120}` |
 | Gemma-4 12B (`gemma4_unified`: linear patch embedder, resident under either placement) | same budgets, one 48x48 super-patch per soft token | same as the tower releases | same |
 | GLM-5.3-Flash (`glm5_next`: ViT tower, streamed under `--mm-encoder-weights host`) | one token per 28x28 pixels of the resized image, dynamic resolution on a canvas zero-padded to a 28-multiple | token counts, passed through as the processor's `min_image_tokens` / `max_image_tokens`; checkpoint defaults 16 to 8000 tokens | `{"max_image_tokens": 2048}` |
@@ -264,3 +265,19 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   tokens of context, and an over-long prompt is a clean 400 `context_length_exceeded`.
   Long-context serving needs `--kv-cache-dtype fp8` and/or `--num-tokens` (the shipped
   launch profiles set both); the ceiling is reported in the 400 message.
+- Qwen4-35B-A3B (`model_type qwen4_moe`) is the same decoder at 40 layers (30 GatedDeltaNet +
+  10 QSA), hidden 2048, 256 NVFP4 routed experts top-8 of width 512, and a 19 GiB PLE table at
+  layer 2 (`ngram_vocab_size_base` 10M over 16 heads). The PLE backends (`disk` default,
+  `pinned`), the `mtp` draft (`--speculative-algorithm mtp`, the checkpoint's own `mtp.*`
+  layer) and the sharded dense projections / NVFP4 expert banks are the Qwen3.8-Flash-Next
+  ones, so `--tp-size 2+` and `--kv-cache-dtype fp8`/`int8` apply unchanged. On a 24 GB card
+  the experts need `--moe-strategy offload` plus `--moe-cache-auto`; that combination serves
+  images, tool calls and long context, as far as the KV budget reaches (the checkpoint's
+  ceiling is 1,048,576 tokens).
+- A Qwen4-35B-A3B GGUF is two files: part 1 holds the weights and part 2 only the PLE table
+  (`per_layer_token_embd`, IQ4_NL / Q5_1 / Q8_0 by quant). Pass part 1 as `--model` with part 2
+  beside it; the engram files in the repo's `engram/` folder are the same table at another
+  precision, and a hand-swapped one must be stamped as file 2 of 2 first (its README's
+  `set_split.py`). Image input comes from the repo's `mmproj-*.gguf`. The `mtp-*.gguf` sidecar
+  is llama.cpp's nextn block (`blk.N.nextn.*`), which this reader does not take, so a GGUF
+  target drafts only from a Strata-format pack.
