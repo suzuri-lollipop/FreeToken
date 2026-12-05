@@ -212,7 +212,7 @@ def test_download_hf_weight_failure_becomes_value_error(tmp_path, monkeypatch):
 
 def test_load_tokenizer_fills_an_empty_chat_template_from_the_hub(tmp_path, monkeypatch):
     stub = StubTokenizer()
-    monkeypatch.setattr(hf, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda p: stub))
+    monkeypatch.setattr(hf, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda p, **kwargs: stub))
     (tmp_path / "chat_template.json").write_text(json.dumps({"chat_template": "TEMPLATE"}))
     monkeypatch.setattr(hf, "hf_hub_download", lambda repo_id, filename: str(tmp_path / "chat_template.json"))
 

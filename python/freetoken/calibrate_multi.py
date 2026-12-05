@@ -267,7 +267,8 @@ def spec_backends_for(requested: str, draft_path: str | None, *,
     at config time so it gets no arm, other checkpoints get mtp + dflash; an
     unreadable model type keeps mtp + dflash and leaves dspark to an explicit
     --spec. dflash is skipped without a draft checkpoint, dspark outside
-    inkling2_loop or above tp 1, rather than failing the run."""
+    inkling2_loop or above tp 1, rather than failing the run. The Qwen4 family
+    (qwen4_exp, qwen4_moe) takes the default: both ship a servable ``mtp.*`` head."""
     if requested.strip().lower() in ("none", "off", ""):
         return []
     if requested.strip().lower() == "auto":

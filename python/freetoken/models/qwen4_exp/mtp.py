@@ -1,4 +1,4 @@
-"""Qwen3.8-Flash-Next MTP draft: the checkpoint's own ``mtp.*`` layer, one QSA decoder layer over the hyper-connection streams.
+"""Qwen4 MTP draft: the checkpoint's own ``mtp.*`` layer, one QSA decoder layer over the hyper-connection streams.
 
 Draft row c reads the target's residual streams before the final mix, ``R_c [hc_count*hidden]``, and the token after it::
 

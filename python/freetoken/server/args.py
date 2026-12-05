@@ -121,6 +121,16 @@ def _json_object(text: str) -> dict:
     return value
 
 
+def _is_qwen4_family(marker: str) -> bool:
+    """Qwen4 checkpoints: qwen4_exp (Qwen3.8-Flash-Next), qwen4_moe (Qwen4-35B-A3B, whose
+    transformers classes are Qwen4Exp subclasses) and the shared qwen4exp GGUF arch. All use
+    the ``<tool_call><function=...>`` XML format and start generation inside ``<think>``."""
+    return any(
+        tag in marker
+        for tag in ("qwen4_exp", "qwen4exp", "qwen4_moe", "qwen4moe", "qwen3.8-flash")
+    )
+
+
 def parse_args(
     args: List[str],
     run_shell: bool = False,
@@ -247,7 +257,7 @@ def parse_args(
             return "muse_glimmer"
         if "gemma4" in marker:
             return "gemma4"
-        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
+        if _is_qwen4_family(marker):
             return "qwen3_coder"
         if (
             "qwen3_5" in marker
@@ -300,7 +310,7 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
+        if _is_qwen4_family(marker):
             return "qwen3"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"

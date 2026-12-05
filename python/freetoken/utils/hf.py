@@ -60,6 +60,27 @@ def _ensure_family_hf_config(model_path: str) -> None:
         import freetoken.models.ernie5_5_moe.config  # noqa: F401  (registers Ernie55HFConfig)
 
 
+def _tokenizer_compat_subfolder(model_path: str) -> str | None:
+    """The Jinja-compatible tokenizer tree Qwen4 releases ship next to their reference tokenizer.
+
+    A Qwen4 ``tokenizer_config.json`` names ``Qwen4Tokenizer`` through ``auto_map``: a
+    ``tiktoken``-backed Python encoder (it also imports ``xgrammar``) whose prompt rendering
+    replaces ``apply_chat_template``. FreeToken renders the template for itself and tokenizes
+    the text separately, so it serves the ``tokenizer-compat/`` tree instead -- the same vocab
+    and Jinja template the GGUF conversion embeds, and the one a release can be served from
+    without those two packages.
+    """
+    if os.path.isdir(model_path):
+        path = os.path.join(model_path, "tokenizer-compat", "tokenizer_config.json")
+        return "tokenizer-compat" if os.path.isfile(path) else None
+    try:
+        found = optional_hf_file(model_path, "tokenizer-compat/tokenizer_config.json")
+    except (OSError, ValueError):
+        # not a repo id either: the AutoTokenizer call below reports the real problem
+        return None
+    return "tokenizer-compat" if found is not None else None
+
+
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     from freetoken.models.gguf.reader import gguf_config_source
 
@@ -70,7 +91,9 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     _ensure_family_hf_config(model_path)
     # trust_remote_code: families whose tokenizer ships in the checkpoint (ERNIE's
     # ErnieChatTokenizer via auto_map) refuse to load without it.
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path, subfolder=_tokenizer_compat_subfolder(model_path), trust_remote_code=True
+    )
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
         try:

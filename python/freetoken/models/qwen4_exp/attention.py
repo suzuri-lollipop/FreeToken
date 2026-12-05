@@ -1,6 +1,6 @@
-"""QSA full-attention layer for Qwen3.8-Flash-Next (12 of 48 layers).
+"""QSA full-attention layer for the Qwen4 family (the full_attention layers).
 
-Gated GQA (24 q heads / 2 kv heads / head_dim 256, per-head zero-centered q/k norms, partial NeoX
+Gated GQA (num_attention_heads q heads / num_key_value_heads kv heads / head_dim, per-head zero-centered q/k norms, partial NeoX
 rope over 64 dims, ``q_proj`` twice as wide for the output gate) plus the weights of the QSA
 indexer (``index_qk_proj`` [640, 2560] = 4 index q heads x 128 then 1 index k head x 128, and the
 two per-head index norms).

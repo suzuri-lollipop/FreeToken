@@ -438,6 +438,19 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         tp_supported=True,
         spec_drafts=_QWEN4_EXP_DRAFTS,
     ),
+    # Qwen4-35B-A3B (model_type qwen4_moe): the same decoder -- transformers' Qwen4Moe* classes
+    # are Qwen4Exp* subclasses with the same forward -- with a 10M-row PLE table at layer 2 and
+    # 256 NVFP4 experts top-8 + a gated shared expert on 4 hyper-connection streams.
+    "Qwen4MoeForConditionalGeneration": ModelSpec(
+        "freetoken.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+        checkpoint_roots=_QWEN_VL_ROOTS,
+        mm_processor=_QWEN_VL_PROCESSOR,
+        encoders=_QWEN4_EXP_ENCODERS,
+        packed_modules_mapping=_QWEN4_EXP_PACKED,
+        tp_supported=True,
+        spec_drafts=_QWEN4_EXP_DRAFTS,
+    ),
     # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Qwen4ExpGGUFForCausalLM": ModelSpec(
         "freetoken.models.qwen4_exp",
